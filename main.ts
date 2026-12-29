@@ -1,9 +1,19 @@
-// Curling Clash — make.fun entry hand-in (Node 22, standard library only).
-// The game is game/ (index.html + src/*.js modules, no network, no build step):
-// you vs AI, drag or keyboard to deliver, spin to curl, hold to sweep.
-// This program copies game/ and screenshots/ to /output and writes
-// /output/dossier.json with the vendored make.fun library, exactly as the
-// starter lays out. Local check: mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Curling Clash — a make.fun "best curling game" entry (Node 22, standard
+// library only). The game is this directory's game/ folder: plain static
+// files a browser loads offline (game/index.html plus its ES modules in
+// game/src/, no library and no network request). You are red, the AI is
+// blue, over 3 ends of 4 stones each, hammer alternating: drag to aim with
+// a trajectory preview, set the curl, release to throw, then sweep your
+// sliding stone home. This program hands the entry in: it copies game/ and
+// screenshots/ from beside this file to /output and writes
+// /output/dossier.json, the summary the judge reads, with the vendored
+// make.fun library in vendor/makefun-game.ts (unmodified from the kit).
+//
+// Serve it locally with `node serve.ts`, then open the local address it
+// prints. Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for
+// /output:
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
