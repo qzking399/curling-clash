@@ -1,232 +1,403 @@
-// Curling Clash — game state, turns, hammer, scoring, mouse + keyboard input.
-import { W, H, HOUSE, R_HOUSE, START, R_STONE, ENDS, PER_END, TEAM, dist } from "./config.js";
-import { stepStones } from "./physics.js";
-import { aiShot } from "./ai.js";
-import { draw } from "./render.js";
+// Curling Clash — match flow and input.
+//
+// You are red, the AI is blue. A match is 3 ends; in each end both sides
+// throw 4 stones, alternating, with the team holding the hammer throwing
+// last. The hammer swaps every end. Only the team with the stone closest to
+// the button scores, one point per stone closer than the opponent's best.
+//
+// Controls: drag on the ice to aim (sideways movement is damped for fine
+// aim, pulling down builds power on a long curve) and release to throw, or
+// use the arrow keys and Space. Q/E or the slider set the curl, and holding
+// S, the SWEEP button, or the ice itself while your stone slides sweeps in
+// front of it to carry it further.
 
-const cv = document.getElementById("game");
-const ctx = cv.getContext("2d");
-const $ = id => document.getElementById(id);
-const msgEl = $("msg"), sweepBtn = $("sweepBtn"), spinEl = $("spin");
+import { VIEW, SHEET, MATCH, launchSpeed, clamp } from './config.js';
+import { makeStone, launch, stepWorld, scoreEnd } from './physics.js';
+import { chooseShot } from './ai.js';
+import { draw, UI } from './render.js';
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+function fitCanvas() {
+  const scale = Math.min(window.innerWidth / VIEW.width, window.innerHeight / VIEW.height);
+  canvas.style.width = `${Math.floor(VIEW.width * scale)}px`;
+  canvas.style.height = `${Math.floor(VIEW.height * scale)}px`;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = VIEW.width * dpr;
+  canvas.height = VIEW.height * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', fitCanvas);
+fitCanvas();
+
+const other = (team) => (team === 'red' ? 'blue' : 'red');
+const teamName = (team) => (team === 'red' ? 'RED' : 'BLUE');
 
 const state = {
-  stones: [], trail: [], turn: "ai", hammer: "you",
-  thrown: { you: 0, ai: 0 }, score: { you: 0, ai: 0 },
-  endNo: 1, phase: "aim", aim: null, spin: 0,
+  stones: [],
+  scores: { red: 0, blue: 0 },
+  end: 1,
+  hammer: 'red',
+  turn: 'blue',
+  thrown: { red: 0, blue: 0 },
+  stonesLeft: { red: MATCH.stonesPerEnd, blue: MATCH.stonesPerEnd },
+  phase: 'aim', // aim | moving | aiWait | banner | over
+  aim: 0,
+  power: 0.54,
+  spin: 0.4,
+  sweeping: false,
+  sweepMarks: [],
+  message: '',
+  hint: 'Drag to aim · release to throw · arrow keys aim/power · Q/E curl · hold S to sweep',
+  banner: null,
+  time: 0,
+  preset: false,
 };
-let drag = null, sweeping = false, aiTimer = 0, lastTs = 0;
-// Keyboard aim: angle offset + power, delivered with Space.
-let keyAim = { angle: 0, power: 330 };
 
-const setMsg = t => { msgEl.textContent = t; };
+let activeStone = null;
+let aiTimer = 0;
+let bannerTimer = 0;
+let sweepHeld = false;
+let markTimer = 0;
+let aiWillSweep = false;
 
-function updateHud() {
-  $("scoreYou").textContent = state.score.you;
-  $("scoreAi").textContent = state.score.ai;
-  $("endLab").textContent = `End ${state.endNo} / ${ENDS}`;
-  $("hammerLab").textContent = `🔨 Hammer ${TEAM[state.hammer].emoji}`;
-  const left = PER_END - state.thrown.you;
-  $("stonesLab").textContent = "●".repeat(Math.max(0, left)) + "○".repeat(PER_END - Math.max(0, left));
-  $("stonesLab").style.color = state.turn === "you" ? "#ff8f8f" : "#8fc6ff";
+function syncCounts() {
+  state.stonesLeft.red = MATCH.stonesPerEnd - state.thrown.red;
+  state.stonesLeft.blue = MATCH.stonesPerEnd - state.thrown.blue;
 }
 
-function newEnd() {
-  state.stones = []; state.trail = [];
-  state.thrown = { you: 0, ai: 0 };
-  state.hammer = state.endNo % 2 === 1 ? "you" : "ai";   // hammer alternates
-  state.turn = state.hammer === "you" ? "ai" : "you";    // hammer throws last
-  state.phase = state.turn === "ai" ? "aiWait" : "aim";
-  aiTimer = 0.9; drag = null; state.aim = null;
-  setMsg(state.turn === "you"
-    ? `End ${state.endNo} — you throw first. Drag down anywhere, release to deliver!`
-    : `End ${state.endNo} — AI throws first, you hold the hammer 🔨`);
-  updateHud();
-}
-
-function newMatch() {
-  state.score = { you: 0, ai: 0 }; state.endNo = 1;
-  $("overlay").style.display = "none";
-  newEnd();
-}
-
-function deliver(vx, vy, spin) {
-  state.stones.push({ x: START.x, y: START.y, vx, vy, spin, team: state.turn, moving: true });
-  state.thrown[state.turn]++;
-  state.phase = "rolling"; state.aim = null;
-  sweepBtn.disabled = state.turn !== "you";
-  setMsg(state.turn === "you" ? "Stone away! Hold SWEEP (or S) to carry it further 🧹" : "AI delivers…");
-  updateHud();
-}
-
-function afterRoll() {
-  sweepBtn.disabled = true; sweeping = false; sweepBtn.classList.remove("on");
-  state.stones = state.stones.filter(s => s.x > -20 && s.x < W + 20 && s.y > 18 && s.y < H + 10);
-  if (state.thrown.you >= PER_END && state.thrown.ai >= PER_END) return scoreEnd();
-  state.turn = state.turn === "you" ? "ai" : "you";
-  if (state.turn === "ai") { state.phase = "aiWait"; aiTimer = 0.9; setMsg("AI to play…"); }
-  else { state.phase = "aim"; setMsg(`Your stone — ${PER_END - state.thrown.you} left this end.`); }
-  updateHud();
-}
-
-function scoreEnd() {
-  const inHouse = state.stones
-    .filter(s => dist(s, HOUSE) <= R_HOUSE[0] + R_STONE * 0.4)
-    .sort((a, b) => dist(a, HOUSE) - dist(b, HOUSE));
-  let text;
-  if (!inHouse.length) {
-    text = `End ${state.endNo}: blank end, no score.`;
+function promptForTurn() {
+  if (state.turn === 'red') {
+    state.message = state.thrown.red === MATCH.stonesPerEnd - 1 && state.hammer === 'red'
+      ? 'Last stone — the hammer is yours. Make it count!'
+      : 'Your shot — drag to aim, release to throw';
   } else {
-    const winner = inHouse[0].team;
-    const bestOther = inHouse.find(s => s.team !== winner);
-    const pts = inHouse.filter(s => s.team === winner &&
-      (!bestOther || dist(s, HOUSE) < dist(bestOther, HOUSE))).length;
-    state.score[winner] += pts;
-    text = `End ${state.endNo}: ${TEAM[winner].emoji} ${TEAM[winner].name} scores ${pts}!`;
+    state.message = 'Blue is reading the house…';
   }
-  updateHud();
-  if (state.endNo >= ENDS) {
-    state.phase = "over";
-    const win = state.score.you > state.score.ai, tie = state.score.you === state.score.ai;
-    $("ovTitle").textContent = tie ? "🤝 Draw!" : win ? "🏆 You win!" : "😢 AI wins";
-    $("ovSub").textContent = `${text} Final: You ${state.score.you} : ${state.score.ai} AI`;
-    $("overlay").style.display = "flex";
-    setMsg("Match over.");
+}
+
+function startEnd(end, hammer) {
+  state.end = end;
+  state.hammer = hammer;
+  state.stones = [];
+  state.thrown = { red: 0, blue: 0 };
+  state.sweepMarks = [];
+  state.banner = null;
+  activeStone = null;
+  syncCounts();
+  // The team without the hammer throws first.
+  state.turn = other(hammer);
+  state.aim = 0;
+  state.power = 0.54;
+  if (state.turn === 'blue') {
+    state.phase = 'aiWait';
+    aiTimer = 1.2;
   } else {
-    state.endNo++; state.phase = "endDone"; aiTimer = 2.2;
-    setMsg(text + " Next end coming up…");
+    state.phase = 'aim';
+  }
+  promptForTurn();
+}
+
+function startMatch() {
+  state.scores = { red: 0, blue: 0 };
+  startEnd(1, 'red');
+  state.message = 'End 1 — blue throws first, you hold the hammer 🔨';
+}
+
+function throwStone(team, aim, power, spin, call = '') {
+  const stone = makeStone(team, SHEET.centreX, SHEET.hackY);
+  launch(stone, aim, launchSpeed(power), spin);
+  state.stones.push(stone);
+  state.thrown[team]++;
+  syncCounts();
+  activeStone = stone;
+  state.phase = 'moving';
+  state.sweeping = false;
+  aiWillSweep = team === 'blue' && call !== 'takeout' && Math.random() < 0.75;
+  if (team === 'red') {
+    state.message = 'Stone away! Hold S or the ice to sweep 🧹';
+  } else {
+    const calls = { takeout: 'Blue calls the takeout!', guard: 'Blue throws a guard…', draw: 'Blue draws towards the button…' };
+    state.message = calls[call] || 'Blue stone away…';
   }
 }
 
-// Drag aiming: horizontal damped, long power curve, capped — fine control.
-function aimVelocity() {
-  let vx = (drag.ox - drag.x) * 1.25;
-  let vy = (drag.oy - drag.y) * 2.0;
-  const sp = Math.hypot(vx, vy), MAX = 560;
-  if (sp > MAX) { vx *= MAX / sp; vy *= MAX / sp; }
-  return { vx, vy };
-}
-
-function keyAimVelocity() {
-  const ang = -Math.PI / 2 + keyAim.angle;
-  return { vx: Math.cos(ang) * keyAim.power, vy: Math.sin(ang) * keyAim.power };
-}
-
-function loop(ts) {
-  const dt = Math.min(0.033, (ts - lastTs) / 1000 || 0.016);
-  lastTs = ts;
-  for (const p of state.trail) p.life -= dt * 0.55;
-  state.trail = state.trail.filter(p => p.life > 0);
-  if (state.phase === "rolling") {
-    const moving = stepStones(state.stones, dt, sweeping, state.trail);
-    if (!moving && state.stones.every(s => !s.moving)) afterRoll();
+function settle() {
+  state.sweeping = false;
+  // Hog-line rule: a delivered stone that stops short of the hog line
+  // (and touches nothing on the way) is removed from play.
+  let note = '';
+  if (activeStone && !activeStone.out && activeStone.y > SHEET.hogY) {
+    activeStone.out = true;
+    note = activeStone.team === 'red' ? 'Hogged! Too light — stone removed.' : 'Blue hogged it — stone removed.';
   }
-  if (state.phase === "aiWait" || state.phase === "endDone") {
+  activeStone = null;
+
+  const endDone = state.thrown.red >= MATCH.stonesPerEnd && state.thrown.blue >= MATCH.stonesPerEnd;
+  if (endDone) {
+    finishEnd();
+    return;
+  }
+  state.turn = other(state.turn);
+  state.aim = 0;
+  state.power = 0.54;
+  if (state.turn === 'blue') {
+    state.phase = 'aiWait';
+    aiTimer = 1.15;
+  } else {
+    state.phase = 'aim';
+  }
+  promptForTurn();
+  if (note) state.message = note;
+}
+
+function finishEnd() {
+  const result = scoreEnd(state.stones);
+  if (result.team) state.scores[result.team] += result.points;
+  const lead = state.scores.red === state.scores.blue
+    ? `All square at ${state.scores.red}–${state.scores.blue}`
+    : state.scores.red > state.scores.blue
+      ? `You lead ${state.scores.red}–${state.scores.blue}`
+      : `Blue leads ${state.scores.blue}–${state.scores.red}`;
+
+  if (state.end >= MATCH.ends) {
+    state.phase = 'over';
+    const won = state.scores.red > state.scores.blue;
+    const tied = state.scores.red === state.scores.blue;
+    state.banner = {
+      title: tied ? '🤝 MATCH TIED' : won ? '🏆 YOU WIN!' : 'BLUE WINS',
+      sub: `Final score — RED ${state.scores.red} · BLUE ${state.scores.blue}`,
+      action: 'CLICK OR PRESS SPACE TO PLAY AGAIN',
+    };
+    state.message = tied ? 'Honours even. One more match?' : won ? 'Champion of the sheet! 🥌' : 'Blue takes this one — run it back?';
+    return;
+  }
+  state.phase = 'banner';
+  bannerTimer = 5;
+  state.banner = {
+    title: result.team
+      ? `END ${state.end} — ${teamName(result.team)} SCORES ${result.points}`
+      : `END ${state.end} — BLANKED`,
+    sub: result.team ? `Closest stones count · ${lead}` : `No stone in the house · ${lead}`,
+    action: `CLICK FOR END ${state.end + 1} · HAMMER TO ${teamName(other(state.hammer))}`,
+  };
+  state.message = result.team === 'red' ? 'Points on the board! 🎉' : result.team === 'blue' ? 'Blue scores — answer back next end.' : 'Blank end — nobody scores.';
+}
+
+function advance() {
+  if (state.phase === 'banner') startEnd(state.end + 1, other(state.hammer));
+  else if (state.phase === 'over') startMatch();
+}
+
+function update(dt) {
+  state.time += dt;
+  if (state.preset) return; // screenshot scenes stay frozen in their pose
+
+  for (const m of state.sweepMarks) m.life -= dt * 0.35;
+  state.sweepMarks = state.sweepMarks.filter((m) => m.life > 0);
+
+  if (state.phase === 'aiWait') {
     aiTimer -= dt;
     if (aiTimer <= 0) {
-      if (state.phase === "aiWait") { const s = aiShot(state.stones); deliver(s.vx, s.vy, s.spin); }
-      else newEnd();
+      const shot = chooseShot(state.stones, state.stonesLeft.blue);
+      state.aim = shot.aim;
+      state.power = shot.power;
+      state.spin = shot.spin;
+      throwStone('blue', shot.aim, shot.power, shot.spin, shot.call);
+    }
+    return;
+  }
+  if (state.phase === 'banner') {
+    bannerTimer -= dt;
+    if (bannerTimer <= 0) advance();
+    return;
+  }
+  if (state.phase !== 'moving') return;
+
+  const moving = state.stones.find((s) => s.moving && !s.out);
+  if (moving && moving.team === 'red') state.sweeping = sweepHeld;
+  else if (moving && moving.team === 'blue') {
+    // Blue sweeps its draws once they slow down, like a real front end.
+    state.sweeping = aiWillSweep && Math.hypot(moving.vx, moving.vy) < 120 && moving.y > SHEET.houseY + 40;
+  } else state.sweeping = false;
+
+  if (state.sweeping && moving) {
+    markTimer -= dt;
+    if (markTimer <= 0) {
+      markTimer = 0.055;
+      state.sweepMarks.push({ x: moving.x, y: moving.y - 34, life: 1 });
+      if (state.sweepMarks.length > 90) state.sweepMarks.shift();
     }
   }
-  draw(ctx, state);
-  requestAnimationFrame(loop);
+  const stillMoving = stepWorld(state.stones, dt, state.sweeping && moving ? moving.team : null);
+  if (!stillMoving) settle();
 }
 
-// ---- Mouse / touch ----
-function pos(e) {
-  const r = cv.getBoundingClientRect();
-  const cx = e.touches ? e.touches[0].clientX : e.clientX;
-  const cy = e.touches ? e.touches[0].clientY : e.clientY;
-  return { x: (cx - r.left) * W / r.width, y: (cy - r.top) * H / r.height };
-}
-cv.addEventListener("mousedown", e => {
-  if (state.phase !== "aim" || state.turn !== "you") return;
-  const p = pos(e); drag = { ox: p.x, oy: p.y, x: p.x, y: p.y }; e.preventDefault();
-});
-window.addEventListener("mousemove", e => {
-  if (!drag) return;
-  const p = pos(e); drag.x = p.x; drag.y = p.y;
-  state.spin = spinEl.value / 100;
-  state.aim = aimVelocity();
-});
-window.addEventListener("mouseup", () => {
-  if (!drag) return;
-  const { vx, vy } = aimVelocity(); drag = null; state.aim = null;
-  if (Math.hypot(vx, vy) < 60) { setMsg("Too soft — pull further!"); return; }
-  deliver(vx, vy, spinEl.value / 100);
-});
-cv.addEventListener("touchstart", e => {
-  if (state.phase !== "aim" || state.turn !== "you") return;
-  const p = pos(e); drag = { ox: p.x, oy: p.y, x: p.x, y: p.y }; e.preventDefault();
-}, { passive: false });
-cv.addEventListener("touchmove", e => {
-  if (!drag) return;
-  const p = pos(e); drag.x = p.x; drag.y = p.y;
-  state.spin = spinEl.value / 100; state.aim = aimVelocity(); e.preventDefault();
-}, { passive: false });
-cv.addEventListener("touchend", () => window.dispatchEvent(new Event("mouseup")));
+// ---- Input ---------------------------------------------------------------
 
-// ---- Keyboard: ←→ aim, ↑↓ weight, Q/E spin, Space deliver, S sweep ----
-window.addEventListener("keydown", e => {
-  if (e.code === "KeyS" && !sweepBtn.disabled) { sweeping = true; sweepBtn.classList.add("on"); }
-  if (state.phase !== "aim" || state.turn !== "you") return;
-  const step = e.shiftKey ? 0.004 : 0.016;
-  if (e.code === "ArrowLeft") keyAim.angle -= step;
-  else if (e.code === "ArrowRight") keyAim.angle += step;
-  else if (e.code === "ArrowUp") keyAim.power = Math.min(560, keyAim.power + 14);
-  else if (e.code === "ArrowDown") keyAim.power = Math.max(80, keyAim.power - 14);
-  else if (e.code === "KeyQ") spinEl.value = Math.max(-100, +spinEl.value - 12);
-  else if (e.code === "KeyE") spinEl.value = Math.min(100, +spinEl.value + 12);
-  else if (e.code === "Space") {
-    const { vx, vy } = keyAimVelocity();
-    state.aim = null;
-    deliver(vx, vy, spinEl.value / 100);
-    e.preventDefault();
+function toLogical(event) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - rect.left) / rect.width * VIEW.width,
+    y: (event.clientY - rect.top) / rect.height * VIEW.height,
+  };
+}
+const inside = (p, r) => p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+
+let drag = null; // { kind: 'aim' | 'curl' | 'sweep', startX, startY, aim0, power0, moved }
+
+canvas.addEventListener('pointerdown', (event) => {
+  const p = toLogical(event);
+  canvas.setPointerCapture(event.pointerId);
+  if (state.phase === 'banner' || state.phase === 'over') { advance(); return; }
+  if (inside(p, UI.sweepButton)) { sweepHeld = true; drag = { kind: 'sweep' }; return; }
+  if (inside(p, UI.throwButton)) {
+    if (state.phase === 'aim' && state.turn === 'red') throwStone('red', state.aim, state.power, state.spin);
     return;
-  } else return;
-  state.spin = spinEl.value / 100;
-  state.aim = keyAimVelocity();
-  e.preventDefault();
-});
-window.addEventListener("keyup", e => {
-  if (e.code === "KeyS") { sweeping = false; sweepBtn.classList.remove("on"); }
-});
-
-// ---- Sweep button ----
-const sweepOn = e => { if (!sweepBtn.disabled) { sweeping = true; sweepBtn.classList.add("on"); e.preventDefault(); } };
-const sweepOff = () => { sweeping = false; sweepBtn.classList.remove("on"); };
-sweepBtn.addEventListener("mousedown", sweepOn);
-sweepBtn.addEventListener("touchstart", sweepOn, { passive: false });
-window.addEventListener("mouseup", sweepOff);
-window.addEventListener("touchend", sweepOff);
-
-$("resetBtn").addEventListener("click", newMatch);
-$("againBtn").addEventListener("click", newMatch);
-
-// ---- Screenshot scenes (?shot=1..3): real game states for the dossier ----
-function shotScene(n) {
-  state.score = { you: 3, ai: 2 }; state.endNo = 2; state.hammer = "ai";
-  state.turn = "you"; state.phase = "aim";
-  state.thrown = { you: 2, ai: 3 };
-  const S = (x, y, team) => ({ x, y, vx: 0, vy: 0, spin: 0, team, moving: false });
-  if (n === 1) {
-    state.stones = [S(212, 148, "you"), S(238, 172, "ai"), S(186, 128, "ai"), S(222, 112, "you"), S(168, 196, "you")];
-    state.aim = { vx: -14, vy: -332 }; state.spin = 0.35;
-    setMsg("End 2 — draw around the guard, or take out the blue stone?");
-  } else if (n === 2) {
-    state.stones = [S(215, 150, "you"), S(252, 138, "ai"), S(196, 104, "you"), S(240, 196, "ai")];
-    state.stones.push({ x: 224, y: 330, vx: 0, vy: -180, spin: 0.4, team: "you", moving: false });
-    for (let i = 0; i < 26; i++) state.trail.push({ x: 224 - i * 0.7, y: 352 + i * 7, life: 1 - i / 30 });
-    state.phase = "rolling"; sweepBtn.disabled = false;
-    setMsg("Sweep! 🧹 Holding the line into the house…");
-  } else {
-    state.score = { you: 5, ai: 4 }; state.endNo = 3; state.hammer = "you";
-    state.stones = [S(214, 146, "you"), S(232, 158, "you"), S(196, 132, "ai"), S(246, 120, "ai"), S(178, 172, "you"), S(258, 184, "ai")];
-    state.aim = { vx: 10, vy: -356 }; state.spin = -0.3;
-    setMsg("Final end, hammer in hand 🔨 — last stone for the win!");
   }
-  updateHud();
+  const track = UI.curlTrack;
+  if (p.x >= track.x - 24 && p.x <= track.x + track.w + 24 && Math.abs(p.y - (track.y + 5)) < 30) {
+    drag = { kind: 'curl' };
+    setSpinFromX(p.x);
+    return;
+  }
+  if (state.phase === 'moving') { sweepHeld = true; drag = { kind: 'sweep' }; return; }
+  if (state.phase === 'aim' && state.turn === 'red' && p.y < UI.panel.y) {
+    drag = { kind: 'aim', startX: p.x, startY: p.y, aim0: state.aim, power0: state.power, moved: 0 };
+  }
+});
+
+function setSpinFromX(x) {
+  const track = UI.curlTrack;
+  state.spin = clamp(((x - track.x) / track.w) * 2 - 1, -1, 1);
 }
 
-const shot = new URLSearchParams(location.search).get("shot");
-if (shot) shotScene(+shot); else newMatch();
-requestAnimationFrame(loop);
+canvas.addEventListener('pointermove', (event) => {
+  if (!drag) return;
+  const p = toLogical(event);
+  if (drag.kind === 'curl') { setSpinFromX(p.x); return; }
+  if (drag.kind !== 'aim') return;
+  const dx = p.x - drag.startX;
+  const dy = p.y - drag.startY;
+  drag.moved = Math.max(drag.moved, Math.hypot(dx, dy));
+  // Sideways drag is heavily damped so aim can be feathered; pulling down
+  // builds power along a long, forgiving curve.
+  state.aim = clamp(drag.aim0 + dx * 0.00042, -0.3, 0.3);
+  state.power = clamp(drag.power0 + dy * 0.0015, 0.05, 1);
+});
+
+function endDrag() {
+  if (!drag) return;
+  const wasAim = drag.kind === 'aim' && drag.moved > 26;
+  if (drag.kind === 'sweep') sweepHeld = false;
+  drag = null;
+  if (wasAim && state.phase === 'aim' && state.turn === 'red') {
+    throwStone('red', state.aim, state.power, state.spin);
+  }
+}
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+
+window.addEventListener('keydown', (event) => {
+  const key = event.key.toLowerCase();
+  if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown', ' '].includes(key)) event.preventDefault();
+  if (key === 's') { sweepHeld = true; return; }
+  if (state.phase === 'banner' || state.phase === 'over') {
+    if (key === ' ' || key === 'enter') advance();
+    return;
+  }
+  if (key === 'r') { startMatch(); return; }
+  if (state.phase !== 'aim' || state.turn !== 'red') return;
+  const fine = event.shiftKey ? 0.35 : 1;
+  if (key === 'arrowleft') state.aim = clamp(state.aim - 0.005 * fine, -0.3, 0.3);
+  else if (key === 'arrowright') state.aim = clamp(state.aim + 0.005 * fine, -0.3, 0.3);
+  else if (key === 'arrowup') state.power = clamp(state.power + 0.02 * fine, 0.05, 1);
+  else if (key === 'arrowdown') state.power = clamp(state.power - 0.02 * fine, 0.05, 1);
+  else if (key === 'q') state.spin = clamp(state.spin - 0.1, -1, 1);
+  else if (key === 'e') state.spin = clamp(state.spin + 0.1, -1, 1);
+  else if (key === ' ') throwStone('red', state.aim, state.power, state.spin);
+});
+window.addEventListener('keyup', (event) => {
+  if (event.key.toLowerCase() === 's') sweepHeld = false;
+});
+
+// ---- Screenshot presets (?shot=1..3) --------------------------------------
+// Frozen, representative scenes so screenshots show real gameplay: aiming
+// with the trajectory preview, a stone being swept down the sheet, and an
+// end being scored.
+
+function place(team, x, y, angle = 0) {
+  const s = makeStone(team, x, y);
+  s.angle = angle;
+  state.stones.push(s);
+  return s;
+}
+
+function loadShot(n) {
+  state.preset = true;
+  state.stones = [];
+  state.banner = null;
+  if (n === 1) {
+    state.end = 1; state.hammer = 'red'; state.turn = 'red'; state.phase = 'aim';
+    state.scores = { red: 0, blue: 0 };
+    state.thrown = { red: 2, blue: 2 };
+    place('blue', 332, 238, 0.6);
+    place('red', 428, 318, -0.4);
+    place('red', 302, 472, 0.9);
+    place('blue', 458, 202, 0.2);
+    state.aim = -0.075; state.power = 0.54; state.spin = 0.55;
+    state.message = 'Your shot — drag to aim, release to throw';
+  } else if (n === 2) {
+    state.end = 2; state.hammer = 'blue'; state.turn = 'red'; state.phase = 'moving';
+    state.scores = { red: 2, blue: 1 };
+    state.thrown = { red: 3, blue: 2 };
+    place('blue', 348, 252, 0.4);
+    place('red', 424, 300, -0.7);
+    place('blue', 300, 330, 1.1);
+    place('red', 392, 452, 0.3);
+    const sliding = place('red', 398, 548, 0.8);
+    sliding.vx = 14; sliding.vy = -196; sliding.spin = 0.6; sliding.moving = true;
+    state.sweeping = true;
+    state.sweepMarks = [];
+    for (let i = 0; i < 16; i++) {
+      state.sweepMarks.push({ x: 386 + Math.sin(i * 1.7) * 14, y: 592 + i * 13, life: 1 - i * 0.045 });
+    }
+    state.aim = 0.02; state.power = 0.58; state.spin = 0.6;
+    state.message = 'Sweep! Sweep! — hold S to carry it home 🧹';
+  } else {
+    state.end = 2; state.hammer = 'red'; state.turn = 'blue'; state.phase = 'banner';
+    state.scores = { red: 4, blue: 2 };
+    state.thrown = { red: 4, blue: 4 };
+    place('red', 366, 268, 0.5);
+    place('red', 408, 306, -0.3);
+    place('blue', 318, 214, 0.9);
+    place('blue', 452, 262, 0.1);
+    place('red', 292, 356, 1.2);
+    place('blue', 292, 612, -0.8);
+    place('red', 478, 368, 0.4);
+    place('blue', 238, 392, 0.7);
+    state.aim = -0.03; state.power = 0.62; state.spin = -0.4;
+    state.banner = {
+      title: 'END 2 — RED SCORES 2',
+      sub: 'Closest stones count · You lead 4–2',
+      action: 'CLICK FOR END 3 · HAMMER TO BLUE',
+    };
+    state.message = 'Points on the board! 🎉';
+  }
+  syncCounts();
+}
+
+const shotParam = new URLSearchParams(window.location.search).get('shot');
+if (shotParam === '1' || shotParam === '2' || shotParam === '3') loadShot(Number(shotParam));
+else startMatch();
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw(ctx, state);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
