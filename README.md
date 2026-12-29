@@ -1,20 +1,32 @@
-# 🥌 冰壶大作战 · Curling Clash
+# 🥌 Curling Clash · 冰壶大作战
 
-一个单文件网页冰壶游戏，为 make.fun「Make the best curling game」比赛制作。
+A web curling game vs AI, built for the make.fun bounty
+"Make the best curling game". Pure HTML/CSS/JS + Canvas, zero dependencies,
+no network requests — open `game/index.html` in a desktop browser and play.
 
-## 玩法
-- 你（红壶）与 AI（蓝壶）轮流投壶，每局各 4 只，共 3 局。
-- 按住红壶往下拉瞄准，松手投出；拉得越远力气越大，右侧有力度条和轨迹预览。
-- 旋转滑杆控制壶的拐弯方向（左旋/右旋），速度越慢拐得越明显。
-- 投出后按住「扫冰」降低摩擦，让壶滑得更远。
-- 壶之间可以碰撞：撞开对方的好壶，或把自己的壶护在圆心前。
-- 每局结束时，离圆心最近的一方得分，有几只壶比对方最近的壶更近就得几分。
+**Live demo:** https://qzking399.github.io/curling-clash/
 
-## 技术
-- 纯 HTML/CSS/JavaScript + Canvas，零依赖，单文件 `index.html`。
-- 自研物理：摩擦、旋转侧向力（curl）、等质量弹性碰撞、侧边反弹。
-- AI 会瞄准大本营，看到你的壶占住圆心时会尝试撞壶（takeout）。
-- 支持鼠标与触摸，响应式布局，手机上也能玩。
+## How to play
+- You (red) vs AI (blue), 4 stones each per end, 3 ends, hammer alternates.
+- Closest stone to the button scores — one point per stone closer than the
+  opponent's best.
+- **Mouse/touch:** drag anywhere to aim (trajectory preview + power meter),
+  release to deliver. Dragging is damped horizontally for fine control.
+- **Keyboard:** ←→ aim, ↑↓ weight, Q/E spin, Space deliver, hold **S** to sweep.
+- **Spin** curls the stone as it slows; **sweeping** (hold the button or S)
+  reduces friction, carries the stone further and holds its line, leaving a
+  brush trail. Stones collide — draws, guards and takeouts all work.
+- The AI draws to the house and attempts takeouts when your stone sits shot.
 
-## 运行
-直接用浏览器打开 `index.html` 即可。
+## Layout (make.fun entry)
+- `game/` — the static game: `index.html` + `src/` modules
+  (`config.js` rink/physics constants, `physics.js` friction/curl/collisions,
+  `ai.js` opponent, `render.js` ice/stones/trail, `main.js` state/input).
+- `screenshots/` — 3 screenshots of the game (first is the cover).
+- `main.ts` — Node 22 hand-in: copies `game/` + `screenshots/` to `/output`
+  and writes `dossier.json` via the vendored `vendor/makefun-game.ts`.
+- `serve.ts` — local static server (`node serve.ts`, http://localhost:8080).
+- `SESSION.md` — agent session record of how the game was built.
+- `LICENSE` — MIT.
+
+Local check: `mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts`
