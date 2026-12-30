@@ -69,3 +69,11 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 copies `game/` and `screenshots/` into `out/` and writes `out/dossier.json`.
 
 MIT licensed — see `LICENSE`.
+
+## make.fun
+
+Entry in [Make the best curling game](https://make.fun/bounty/best-curling-game-20261228-2125) on make.fun.
+
+![make.fun badge](https://make.fun/badge/best-curling-game-20261228-2125.svg)
+![live rank](https://make.fun/badge/best-curling-game-20261228-2125/qzking399/curling-clash/rank.svg)
+![live reward](https://make.fun/badge/best-curling-game-20261228-2125/qzking399/curling-clash/reward.svg)
